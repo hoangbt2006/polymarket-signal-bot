@@ -1,0 +1,43 @@
+name: VIP Payment Verifier
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-payments:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Verify Polygon USDC payments
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          VIP_CHANNEL_ID: ${{ secrets.VIP_CHANNEL_ID }}
+          WALLET_ADDRESS: ${{ secrets.WALLET_ADDRESS }}
+          VIP_PRICE_USDC: "20"
+        run: python payment_bot.py
+
+      - name: Save payment state
+        run: |
+          if [ -f payments.json ]; then
+            git config user.name "Polymarket Bot"
+            git config user.email "bot@users.noreply.github.com"
+            git pull --rebase origin main || true
+            git add payments.json
+            git diff --staged --quiet || git commit -m "Update payment state"
+            git push
+          fi
