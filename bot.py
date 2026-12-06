@@ -6,13 +6,15 @@ import requests
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"].strip()
 CHANNEL_ID = os.environ["CHANNEL_ID"].strip()
+VIP_CHANNEL_ID = os.environ.get("VIP_CHANNEL_ID", "").strip()
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
+VIP_PRICE_USDC = int(float(os.environ.get("VIP_PRICE_USDC", "20")))
 IS_MANUAL_RUN = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
 
 STATE_FILE = "state.json"
-MIN_VOLUME_24H = 20000      # Chi quet keo co thanh khoan 24h tu 20,000 USDC tro len
-SPIKE_THRESHOLD = 0.05      # Canh bao khi ty le keo bien dong >= 5% trong 30 phut
-COOLDOWN_SECONDS = 6 * 3600 # Khong bao lai cung 1 keo trong vong 6 tieng
+MIN_VOLUME_24H = 20000      # Minimum $20k 24h volume
+VIP_SPIKE_THRESHOLD = 0.04  # Alert when odds move >= 4% in 30 mins
+COOLDOWN_SECONDS = 6 * 3600
 MAX_ALERTS_PER_RUN = 3
 
 
@@ -24,20 +26,32 @@ def load_state():
                 return {
                     "prices": data.get("prices", {}),
                     "alerted": data.get("alerted", {}),
+                    "pending_public": data.get("pending_public", []),
                 }
         except Exception:
             pass
-    return {"prices": {}, "alerted": {}}
+    return {"prices": {}, "alerted": {}, "pending_public": []}
 
 
 def save_state(state):
     now = time.time()
-    # Don dep lich su canh bao cu hon 7 ngay
     state["alerted"] = {
         k: v for k, v in state["alerted"].items() if now - v < 7 * 86400
     }
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
+        json.dump(state, f, indent=2, ensure_ascii=False)
+
+
+def get_bot_username():
+    try:
+        resp = requests.get(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getMe", timeout=15
+        )
+        if resp.ok:
+            return resp.json().get("result", {}).get("username", "")
+    except Exception:
+        pass
+    return ""
 
 
 def parse_yes_price(market):
@@ -75,15 +89,15 @@ def fetch_markets():
 
 
 def analyze_with_gemini(question, yes_pct, diff_pct, window_label, vol_24h):
-    direction = "TĂNG" if diff_pct > 0 else "GIẢM"
+    direction = "SURGED" if diff_pct > 0 else "DROPPED"
     prompt = (
-        f"Bạn là chuyên gia phân tích thị trường dự đoán Polymarket. "
-        f"Hãy viết phân tích cực ngắn gọn (tối đa 3 gạch đầu dòng, tổng dưới 65 từ, bằng tiếng Việt, không dùng ký tự markdown ** hay #) "
-        f"cho biến động sau:\n"
-        f"- Kèo: {question}\n"
-        f"- Xác suất YES hiện tại: {yes_pct:.1f}% ({direction} {abs(diff_pct):.1f}% trong {window_label})\n"
-        f"- Khối lượng 24h: ${vol_24h:,.0f}\n"
-        f"Nội dung 3 dòng gồm: (1) Ý nghĩa biến động dòng tiền, (2) Yếu tố/tin tức có thể tác động, (3) Điểm cần chú ý."
+        f"You are a sharp Polymarket prediction market analyst. "
+        f"Write a concise English breakdown (max 3 short bullet points starting with '-', total under 55 words, no markdown bold ** or #) "
+        f"for this odds move:\n"
+        f"- Market: {question}\n"
+        f"- Current YES odds: {yes_pct:.1f}% ({direction} {abs(diff_pct):.1f}% in {window_label})\n"
+        f"- 24h Volume: ${vol_24h:,.0f}\n"
+        f"Cover: (1) What this flow signals, (2) Likely catalyst/news driver, (3) Key risk to watch."
     )
 
     payload = {"contents": [{"parts": [{"text": prompt}]}]}
@@ -100,38 +114,51 @@ def analyze_with_gemini(question, yes_pct, diff_pct, window_label, vol_24h):
                 if text:
                     return text
         except Exception as exc:
-            print(f"Loi goi {model}: {exc}")
+            print(f"Error calling {model}: {exc}")
 
-    return "Dòng tiền đang biến động nhanh trên kèo này. Hãy kiểm tra thêm tin tức chính thống trước khi ra quyết định."
+    return "- Sharp odds repricing detected on heavy liquidity.\n- Check breaking news feeds before positioning.\n- Watch order book depth for potential mean reversion."
 
 
-def send_telegram(message_html):
+def send_telegram(chat_id, message_html, reply_markup=None):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     payload = {
-        "chat_id": CHANNEL_ID,
+        "chat_id": chat_id,
         "text": message_html,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
     resp = requests.post(url, json=payload, timeout=20)
     if not resp.ok:
-        raise RuntimeError(f"Loi gui Telegram ({resp.status_code}): {resp.text}")
+        raise RuntimeError(f"Telegram send error ({resp.status_code}): {resp.text}")
 
 
-def build_message(item):
+def build_message(item, is_vip=True):
     icon = "🟢" if item["diff"] > 0 else "🔴"
     sign = "+" if item["diff"] > 0 else ""
     question = html.escape(item["question"])
     ai_note = html.escape(item["analysis"])
     url = html.escape(item["url"])
 
+    if is_vip:
+        header = f"⚡ <b>[VIP REAL-TIME] POLYMARKET ODDS ALERT ({item['window']})</b>"
+        footer = f'🔗 <a href="{url}">Trade on Polymarket</a>'
+    else:
+        header = "⏱️ <b>[30-MIN DELAYED] POLYMARKET ODDS ALERT</b>"
+        footer = (
+            f'🔗 <a href="{url}">View on Polymarket</a>\n\n'
+            f"<i>💡 VIP members received this alert 30 minutes earlier. "
+            f"Upgrade below for instant signals (${VIP_PRICE_USDC} USDC/mo).</i>"
+        )
+
     return (
-        f"🚨 <b>BIẾN ĐỘNG POLYMARKET ({item['window']})</b>\n\n"
+        f"{header}\n\n"
         f"📌 <b>{question}</b>\n\n"
-        f"{icon} Tỷ lệ YES: <b>{item['yes_pct']:.1f}%</b> ({sign}{item['diff_pct']:.1f}%)\n"
-        f"💰 Volume 24h: <b>${item['vol_24h']:,.0f}</b>\n\n"
-        f"🤖 <b>Góc nhìn AI:</b>\n{ai_note}\n\n"
-        f"🔗 <a href=\"{url}\">Xem trực tiếp trên Polymarket</a>"
+        f"{icon} YES Odds: <b>{item['yes_pct']:.1f}%</b> ({sign}{item['diff_pct']:.1f}%)\n"
+        f"💰 24h Volume: <b>${item['vol_24h']:,.0f}</b>\n\n"
+        f"🤖 <b>AI Quick Take:</b>\n{ai_note}\n\n"
+        f"{footer}"
     )
 
 
@@ -139,8 +166,33 @@ def main():
     state = load_state()
     prev_prices = state["prices"]
     alerted = state["alerted"]
+    pending_public = state["pending_public"]
     is_first_run = len(prev_prices) == 0
+    bot_username = get_bot_username()
 
+    vip_button = None
+    if bot_username:
+        vip_button = {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": f"💎 Unlock Real-Time VIP (${VIP_PRICE_USDC} USDC/mo)",
+                        "url": f"https://t.me/{bot_username}?start=vip",
+                    }
+                ]
+            ]
+        }
+
+    # 1. Publish 30-min delayed alert to Public channel as social proof
+    if VIP_CHANNEL_ID and pending_public:
+        for old_item in pending_public[:1]:
+            send_telegram(
+                CHANNEL_ID, build_message(old_item, is_vip=False), reply_markup=vip_button
+            )
+            print(f"Published delayed alert to Public: {old_item['question']}")
+        pending_public = []
+
+    # 2. Scan active Polymarket markets
     markets = fetch_markets()
     now = time.time()
     new_prices = {}
@@ -160,16 +212,14 @@ def main():
         new_prices[mid] = yes_price
         vol_24h = float(m.get("volume24hr") or 0)
 
-        # Bo qua keo thanh khoan thap hoac gan nhu da nga ngu (<2% hoac >98%)
         if vol_24h < MIN_VOLUME_24H or yes_price <= 0.02 or yes_price >= 0.98:
             continue
 
         in_cooldown = (now - alerted.get(mid, 0)) < COOLDOWN_SECONDS
 
-        # 1. Kiem tra bien dong thuc te so voi 30 phut truoc
         if mid in prev_prices and not in_cooldown:
             diff = yes_price - prev_prices[mid]
-            if abs(diff) >= SPIKE_THRESHOLD:
+            if abs(diff) >= VIP_SPIKE_THRESHOLD:
                 realtime_alerts.append({
                     "id": mid,
                     "question": question,
@@ -177,11 +227,10 @@ def main():
                     "diff": diff,
                     "diff_pct": diff * 100,
                     "vol_24h": vol_24h,
-                    "window": "30 phút qua",
+                    "window": "30m",
                     "url": get_market_url(m),
                 })
 
-        # 2. Luu ung vien bien dong 24h de dung cho lan chay thu dau tien
         day_change = float(m.get("oneDayPriceChange") or 0)
         if abs(day_change) >= 0.03:
             fallback_candidates.append({
@@ -191,37 +240,40 @@ def main():
                 "diff": day_change,
                 "diff_pct": day_change * 100,
                 "vol_24h": vol_24h,
-                "window": "24 giờ qua",
+                "window": "24h",
                 "url": get_market_url(m),
             })
 
-    # Sap xep theo do bien dong manh nhat
     realtime_alerts.sort(key=lambda x: abs(x["diff"]), reverse=True)
     selected = realtime_alerts[:MAX_ALERTS_PER_RUN]
 
-    # Lan chay dau tien hoac bam chay thu cong -> gui ngay 1 keo manh nhat 24h de kiem tra
     if not selected and (is_first_run or IS_MANUAL_RUN) and fallback_candidates:
         fallback_candidates.sort(key=lambda x: abs(x["diff"]), reverse=True)
         selected = fallback_candidates[:1]
 
-    if not selected:
-        print("Khong co keo nao bien dong manh dot bien trong 30 phut qua.")
-    else:
-        for item in selected:
-            item["analysis"] = analyze_with_gemini(
-                item["question"],
-                item["yes_pct"],
-                item["diff_pct"],
-                item["window"],
-                item["vol_24h"],
+    next_pending_public = []
+    for idx, item in enumerate(selected):
+        item["analysis"] = analyze_with_gemini(
+            item["question"],
+            item["yes_pct"],
+            item["diff_pct"],
+            item["window"],
+            item["vol_24h"],
+        )
+        if VIP_CHANNEL_ID:
+            send_telegram(VIP_CHANNEL_ID, build_message(item, is_vip=True))
+            print(f"Sent real-time VIP alert: {item['question']}")
+            if idx == 0:
+                next_pending_public.append(item)
+        else:
+            send_telegram(
+                CHANNEL_ID, build_message(item, is_vip=False), reply_markup=vip_button
             )
-            msg = build_message(item)
-            send_telegram(msg)
-            alerted[item["id"]] = now
-            print(f"Da gui canh bao thanh cong: {item['question']}")
+        alerted[item["id"]] = now
 
     state["prices"] = new_prices
     state["alerted"] = alerted
+    state["pending_public"] = next_pending_public
     save_state(state)
 
 
