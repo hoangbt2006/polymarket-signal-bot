@@ -2,7 +2,7 @@ name: Polymarket Signal Bot
 
 on:
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '5,35 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -12,29 +12,32 @@ jobs:
   run-bot:
     runs-on: ubuntu-latest
     steps:
-      - name: Tai ma nguon
+      - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Cai dat Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Cai thu vien requests
+      - name: Install dependencies
         run: pip install requests
 
-      - name: Chay bot quet Polymarket
+      - name: Run Polymarket scanner
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+          VIP_CHANNEL_ID: ${{ secrets.VIP_CHANNEL_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          VIP_PRICE_USDC: "20"
         run: python bot.py
 
-      - name: Luu trang thai gia chong spam
+      - name: Save market state
         run: |
           if [ -f state.json ]; then
             git config user.name "Polymarket Bot"
             git config user.email "bot@users.noreply.github.com"
+            git pull --rebase origin main || true
             git add state.json
             git diff --staged --quiet || git commit -m "Update market state"
             git push
